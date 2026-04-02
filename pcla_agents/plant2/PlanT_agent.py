@@ -2,6 +2,7 @@ import os
 import re
 import json
 import yaml
+import csv
 from pathlib import Path
 from datetime import datetime
 
@@ -50,6 +51,7 @@ class PlanTAgent(DataAgent):
         
         self.initialized = False
         self.control_history = [(0,0,0) for _ in range(25)]
+        self.speed_history = []
 
         self.img_path = os.environ["PLANT_VIZ"]
         self.visualize_plant = len(self.img_path) > 0
@@ -176,6 +178,7 @@ class PlanTAgent(DataAgent):
         result["yaw"] = t_u.normalize_angle(compass)
 
         result['gps'] = pos[:2]
+        # print('tick data: pos: {0}, {1}, {2}, speed: {3}, compass: {4}, yaw: {5}'.format(pos[0], pos[1], pos[2], speed, compass, result['yaw']))
 
         if self.input_bev:
             bev = self.ss_bev_manager.get_observation(None)['bev_semantic_classes']
@@ -219,7 +222,9 @@ class PlanTAgent(DataAgent):
         ego_matrix = np.array(ego_transform.get_matrix())
         ego_rotation = ego_transform.rotation
         ego_yaw = np.deg2rad(ego_rotation.yaw)
-        ego_vehicle_speed = self._vehicle.get_velocity().length()
+        ego_vehicle_speed = tick_data["speed"]
+        # print('pos after tick: ', ego_vehicle_location.x, ego_vehicle_location.y, ego_vehicle_location.z, ego_rotation.pitch, ego_rotation.yaw, ego_rotation.roll)
+        # print('ego speed: ', ego_vehicle_speed)
 
         # Traffic lights
         if next_traffic_light is not None and next_light_dist < 30:
@@ -332,6 +337,13 @@ class PlanTAgent(DataAgent):
             if gt_velocity < 0.01:
                 desired_speed = min(mean_speed, 0.1)
 
+        self.speed_history.append({
+            "step": int(self.step),
+            "frame": int(GameTime.get_frame()),
+            "gt_velocity": float(gt_velocity),
+            "desired_speed": float(desired_speed),
+        })
+        # print('gt_velocity: {0}, desired speed: {1}'.format(float(gt_velocity), float(desired_speed)))
         throttle, brake = self.lon_pid.get_throttle_and_brake(desired_speed < 0.05, desired_speed, gt_velocity)
 
         #### Steering 
@@ -490,6 +502,41 @@ class PlanTAgent(DataAgent):
 
         return input_batch
 
+    def _save_speed_history(self):
+        if not self.speed_history:
+            return
+
+        output_dir = self.img_path if self.visualize_plant else os.getcwd()
+        os.makedirs(output_dir, exist_ok=True)
+
+        csv_path = os.path.join(output_dir, "speed_history.csv")
+        with open(csv_path, "w", newline="") as csv_file:
+            writer = csv.DictWriter(csv_file, fieldnames=["step", "frame", "gt_velocity", "desired_speed"])
+            writer.writeheader()
+            writer.writerows(self.speed_history)
+
+        try:
+            import matplotlib.pyplot as plt
+
+            steps = [row["step"] for row in self.speed_history]
+            gt_velocity = [row["gt_velocity"] for row in self.speed_history]
+            desired_speed = [row["desired_speed"] for row in self.speed_history]
+
+            plt.figure(figsize=(10, 4))
+            plt.plot(steps, gt_velocity, label="gt_velocity", linewidth=2)
+            plt.plot(steps, desired_speed, label="desired_speed", linewidth=2)
+            plt.xlabel("step")
+            plt.ylabel("speed (m/s)")
+            plt.title("Speed History")
+            plt.grid(True, alpha=0.3)
+            plt.legend()
+            plt.tight_layout()
+            plt.savefig(os.path.join(output_dir, "speed_history.png"))
+            plt.close()
+        except ImportError:
+            print("matplotlib is not installed; saved speed history CSV only.")
+
     def destroy(self, results = None):
+        self._save_speed_history()
         super().destroy()
         del self.net

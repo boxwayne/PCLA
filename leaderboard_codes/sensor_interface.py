@@ -201,6 +201,7 @@ class SensorInterface(object):
         self._data_buffers = {}
         self._new_data_buffers = Queue()
         self._queue_timeout = 10
+        self._sensor_overrides = {}
 
         # Only sensor that doesn't get the data on tick, needs special treatment
         self._opendrive_tag = None
@@ -222,6 +223,12 @@ class SensorInterface(object):
 
         self._new_data_buffers.put((tag, timestamp, data))
 
+    def set_sensor_override(self, tag, data):
+        if tag not in self._sensors_objects:
+            raise SensorConfigurationInvalid("The sensor with tag [{}] has not been created!".format(tag))
+
+        self._sensor_overrides[tag] = data
+
     def get_data(self):
         try: 
             data_dict = {}
@@ -236,6 +243,11 @@ class SensorInterface(object):
                 sensor_data = self._new_data_buffers.get(True, self._queue_timeout)
                 # print("Getting {} - {}".format(sensor_data[0],sensor_data[1]))
                 data_dict[sensor_data[0]] = ((sensor_data[1], sensor_data[2]))
+
+            for tag, override_data in self._sensor_overrides.items():
+                if tag in data_dict:
+                    timestamp, _ = data_dict[tag]
+                    data_dict[tag] = (timestamp, override_data)
 
         except Empty:
             raise SensorReceivedNoData("A sensor took too long to send their data")
