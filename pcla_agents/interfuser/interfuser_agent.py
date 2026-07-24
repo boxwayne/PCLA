@@ -1,5 +1,6 @@
 import os
 import json
+import copy
 import datetime
 import pathlib
 import time
@@ -11,18 +12,25 @@ from collections import deque
 import torch
 import carla
 import numpy as np
+# Compatibility for old InterFuser helper code that still uses np.int.
+# Keep this local to this GT-controller agent; no repo files need to be edited.
+if not hasattr(np, "int"):
+    np.int = int
 from PIL import Image
 from easydict import EasyDict
 
 from torchvision import transforms
 from leaderboard_codes import autonomous_agent1 as autonomous_agent
-from pcla_agents.interfuser.timm.models import create_model
+# Neural-network perception is intentionally disabled in this GT-controller version.
+# from pcla_agents.interfuser.timm.models import create_model
 from utils import lidar_to_histogram_features, transform_2d_points
 from planner import RoutePlanner
 from interfuser_controller import InterfuserController
 from render import render, render_self_car, render_waypoints
 from tracker import Tracker
 from pcla_functions.gnss_guard import GnssSignGuard
+from pcla_agents.interfuser.timm.data.heatmap_utils import generate_heatmap
+from pcla_agents.interfuser.timm.data.det_utils import generate_det_data
 
 import math
 import yaml
@@ -172,6 +180,7 @@ class InterfuserAgent(autonomous_agent.AutonomousAgent):
     def setup(self, path_to_conf_file):
 
         self._hic = DisplayInterface()
+        # self._hic = None
         self.lidar_processed = list()
         self.track = autonomous_agent.Track.SENSORS
         self.step = -1
@@ -197,28 +206,13 @@ class InterfuserAgent(autonomous_agent.AutonomousAgent):
         self.config = load_module_from_path("MainModel", path_to_conf_file).GlobalConfig()
         self.skip_frames = self.config.skip_frames
         self.controller = InterfuserController(self.config)
-        if isinstance(self.config.model, list):
-            self.ensemble = True
-        else:
-            self.ensemble = False
 
-        if self.ensemble:
-            for i in range(len(self.config.model)):
-                self.nets = []
-                net = create_model(self.config.model[i])
-                path_to_model_file = self.config.model_path[i]
-                print('load model: %s' % path_to_model_file)
-                net.load_state_dict(torch.load(path_to_model_file)["state_dict"])
-                net.cuda()
-                net.eval()
-                self.nets.append(net)
-        else:
-            self.net = create_model(self.config.model)
-            path_to_model_file = self.config.model_path
-            print('load model: %s' % path_to_model_file)
-            self.net.load_state_dict(torch.load(path_to_model_file, weights_only=False)["state_dict"])
-            self.net.cuda()
-            self.net.eval()
+        # Controller-only mode:
+        # Do NOT load the InterFuser neural network.
+        # The perception outputs used by the controller will be generated from
+        # CARLA ground-truth actors in run_step().
+        self.ensemble = False
+        self.net = None
         self.softmax = torch.nn.Softmax(dim=1)
         self.traffic_meta_moving_avg = np.zeros((400, 7))
         self.momentum = self.config.momentum
@@ -243,10 +237,39 @@ class InterfuserAgent(autonomous_agent.AutonomousAgent):
             self.save_path.mkdir(parents=True, exist_ok=False)
             (self.save_path / "meta").mkdir(parents=True, exist_ok=False)
 
+    def set_global_plan(self, global_plan_gps, global_plan_world_coord):
+        """
+        Store both GPS and world-coordinate global plans, matching MapAgent.
+        The official data collector's MapAgent uses _plan_gps_HACK for
+        _waypoint_planner.set_route(..., gps=True).
+        """
+        try:
+            super().set_global_plan(global_plan_gps, global_plan_world_coord)
+        except AttributeError:
+            pass
+        self._global_plan = global_plan_gps
+        self._global_plan_world_coord = global_plan_world_coord
+        self._plan_gps_HACK = global_plan_gps
+        self._plan_HACK = global_plan_world_coord
+
     def _init(self):
+        # Original InterFuser route planner used by tick() for next command and target point.
+        route_for_planner = getattr(self, "_plan_gps_HACK", None)
+        if route_for_planner is None:
+            route_for_planner = self._global_plan
+
         self._route_planner = RoutePlanner(4.0, 50.0)
-        self._route_planner.set_route(self._global_plan, True)
+        self._route_planner.set_route(route_for_planner, True)
         self._gnss_guard = GnssSignGuard('interfuser')
+
+        # Data-collection-compatible waypoint planner.
+        # Official MapAgent does:
+        #   self._waypoint_planner = RoutePlanner(4.0, 50)
+        #   self._waypoint_planner.set_route(self._plan_gps_HACK, True)
+        # Keep it separate from _route_planner because run_step() mutates/pops route.
+        self._waypoint_planner = RoutePlanner(4.0, 50.0)
+        self._waypoint_planner.set_route(route_for_planner, True)
+
         self.initialized = True
 
     def _to_route_frame(self, gps):
@@ -395,6 +418,477 @@ class InterfuserAgent(autonomous_agent.AutonomousAgent):
 
         return result
 
+    def collect_actor_data_gt(self, ego_vehicle, max_distance=50.0):
+        """
+        Collect CARLA ground-truth surrounding actors in the same format used by
+        InterFuser's data collection code. This replaces AI perception.
+        """
+        data = {}
+        world = ego_vehicle.get_world()
+        ego_loc = ego_vehicle.get_location()
+
+        vehicles = world.get_actors().filter("*vehicle*")
+        for actor in vehicles:
+            if actor.id == ego_vehicle.id or not actor.is_alive:
+                continue
+
+            loc = actor.get_location()
+            if loc.distance(ego_loc) > max_distance:
+                continue
+
+            ori = actor.get_transform().rotation.get_forward_vector()
+            box = actor.bounding_box.extent
+            vel = actor.get_velocity()
+
+            data[str(actor.id)] = {
+                "loc": [loc.x, loc.y, loc.z],
+                "ori": [ori.x, ori.y, ori.z],
+                "box": [box.x, box.y],
+                "vel": [vel.x, vel.y, vel.z],
+                "tpe": 0,
+            }
+
+        walkers = world.get_actors().filter("*walker*")
+        for actor in walkers:
+            if not actor.is_alive:
+                continue
+
+            loc = actor.get_location()
+            if loc.distance(ego_loc) > max_distance:
+                continue
+
+            ori = actor.get_transform().rotation.get_forward_vector()
+            box = actor.bounding_box.extent
+            vel = actor.get_velocity()
+
+            data[str(actor.id)] = {
+                "loc": [loc.x, loc.y, loc.z],
+                "ori": [ori.x, ori.y, ori.z],
+                "box": [box.x, box.y],
+                "vel": [vel.x, vel.y, vel.z],
+                "tpe": 1,
+            }
+
+        return data
+
+    def build_route_waypoints(self, tick_data, num_waypoints=10):
+        """
+        Build GT waypoint labels in the same way as InterFuser data collection +
+        dataset loading.
+
+        Data generation path in the official repo:
+            AutoPilot.run_step()
+              -> near_node, near_command = self._waypoint_planner.run_step(gps)
+              -> save()
+              -> "future_waypoints": self._waypoint_planner.get_future_waypoints(50)
+
+        Dataset path:
+            for waypoint in measurements["future_waypoints"][:10]:
+                new_loc = R.T @ ([waypoint_x - ego_x, waypoint_y - ego_y])
+            pad missing waypoints with [10000, 10000]
+
+        This function intentionally does NOT use CARLA lane-center wp.next(),
+        and does NOT resample the path. It follows the official data pipeline.
+        """
+        gps = np.array(tick_data["gps"], dtype=np.float32)
+
+        # Important: the official AutoPilot calls run_step(gps) before saving
+        # future_waypoints. run_step() pops route nodes that have already been passed.
+        self._waypoint_planner.run_step(gps)
+
+        future_waypoints = self._waypoint_planner.get_future_waypoints(50)
+
+        ego_x, ego_y = gps[0], gps[1]
+        ego_theta = tick_data["compass"]
+        R = np.array(
+            [
+                [np.cos(np.pi / 2 + ego_theta), -np.sin(np.pi / 2 + ego_theta)],
+                [np.sin(np.pi / 2 + ego_theta),  np.cos(np.pi / 2 + ego_theta)],
+            ],
+            dtype=np.float32,
+        )
+
+        command_waypoints = []
+        for i in range(min(num_waypoints, len(future_waypoints))):
+            waypoint = future_waypoints[i]
+            new_loc = R.T.dot(
+                np.array([waypoint[0] - ego_x, waypoint[1] - ego_y], dtype=np.float32)
+            )
+            command_waypoints.append(new_loc.reshape(1, 2).astype(np.float32))
+
+        # Same padding behavior as carla_dataset.py.
+        for _ in range(num_waypoints - len(command_waypoints)):
+            command_waypoints.append(np.array([10000.0, 10000.0], dtype=np.float32).reshape(1, 2))
+
+        pred_waypoints = np.concatenate(command_waypoints, axis=0).astype(np.float32)
+
+        if np.isnan(pred_waypoints).any():
+            pred_waypoints[np.isnan(pred_waypoints)] = 0.0
+
+        if os.environ.get("DEBUG_GT_WAYPOINTS", "0") == "1":
+            print("future_waypoints[:10] =", future_waypoints[:10])
+            print("pred_waypoints =", pred_waypoints)
+
+        return pred_waypoints
+
+    def angle_diff_deg(self, a, b):
+        return abs((a - b + 180.0) % 360.0 - 180.0)
+
+
+    def choose_lane_continuation(self, current_wp, distance):
+        """
+        Choose the next waypoint that best continues the current lane.
+        This avoids accidentally taking a ramp or branch.
+        """
+        next_wps = current_wp.next(distance)
+
+        if len(next_wps) == 0:
+            return None
+
+        # Prefer driving lanes only.
+        next_wps = [
+            wp for wp in next_wps
+            if wp.lane_type == carla.LaneType.Driving
+        ]
+
+        if len(next_wps) == 0:
+            return None
+
+        # Prefer same lane_id if possible.
+        same_lane_wps = [
+            wp for wp in next_wps
+            if wp.lane_id == current_wp.lane_id
+        ]
+
+        candidates = same_lane_wps if len(same_lane_wps) > 0 else next_wps
+
+        ref_yaw = current_wp.transform.rotation.yaw
+
+        return min(
+            candidates,
+            key=lambda wp: self.angle_diff_deg(wp.transform.rotation.yaw, ref_yaw)
+        )
+
+
+    def world_to_ego_local_lane_point(self, ego_vehicle, target_loc):
+        """
+        Convert a CARLA world location to InterFuser controller waypoint format.
+
+        Output:
+            [lateral, forward]
+
+        For a point directly ahead of ego:
+            lateral ≈ 0
+            forward > 0
+        """
+        ego_tf = ego_vehicle.get_transform()
+        ego_loc = ego_tf.location
+        yaw = math.radians(ego_tf.rotation.yaw)
+
+        dx = target_loc.x - ego_loc.x
+        dy = target_loc.y - ego_loc.y
+
+        forward = math.cos(yaw) * dx + math.sin(yaw) * dy
+        lateral = -math.sin(yaw) * dx + math.cos(yaw) * dy
+
+        return np.array([lateral, -forward], dtype=np.float32)
+
+
+    def smooth_lane_center_waypoints(self, pred_waypoints, alpha=0.35):
+        """
+        Smooth lane-center waypoints to reduce controller steering jitter.
+
+        alpha closer to 1.0:
+            less smoothing
+
+        alpha closer to 0.0:
+            more smoothing
+        """
+        pred_waypoints = pred_waypoints.astype(np.float32)
+
+        if not hasattr(self, "prev_lane_center_waypoints"):
+            self.prev_lane_center_waypoints = None
+
+        if self.prev_lane_center_waypoints is None:
+            self.prev_lane_center_waypoints = pred_waypoints.copy()
+            return pred_waypoints
+
+        # If waypoint sequence jumps too much, reset instead of blending.
+        jump = np.linalg.norm(pred_waypoints[0] - self.prev_lane_center_waypoints[0])
+        if jump > 5.0:
+            self.prev_lane_center_waypoints = pred_waypoints.copy()
+            return pred_waypoints
+
+        smoothed = alpha * pred_waypoints + (1.0 - alpha) * self.prev_lane_center_waypoints
+        self.prev_lane_center_waypoints = smoothed.copy()
+
+        return smoothed.astype(np.float32)
+
+
+    def build_lane_center_waypoints(
+        self,
+        ego_vehicle,
+        num_waypoints=10,
+        spacing=1.0,
+        first_distance=3.5,
+        smooth=True
+    ):
+        """
+        Build stable lane-center waypoints from the current CARLA lane.
+
+        With spacing=1.0 and first_distance=2.0, this generates:
+            2m, 3m, 4m, ..., 11m ahead
+
+        This avoids the first points being hidden inside/under the ego car.
+        It also avoids duplicate padding when CARLA waypoint.next() fails.
+        """
+        world = ego_vehicle.get_world()
+        carla_map = world.get_map()
+
+        ego_loc = ego_vehicle.get_location()
+        ego_wp = carla_map.get_waypoint(
+            ego_loc,
+            project_to_road=True,
+            lane_type=carla.LaneType.Driving
+        )
+
+        # Emergency fallback: straight line in ego frame.
+        if ego_wp is None:
+            pred_waypoints = np.array(
+                [[0.0, first_distance + spacing * i] for i in range(num_waypoints)],
+                dtype=np.float32
+            )
+            return pred_waypoints
+
+        command_waypoints = []
+        last_valid_local_wp = None
+
+        ref_yaw = ego_wp.transform.rotation.yaw
+
+        for i in range(num_waypoints):
+            dist = first_distance + spacing * i
+
+            next_wps = ego_wp.next(dist)
+
+            chosen_wp = None
+
+            if len(next_wps) > 0:
+                # Prefer driving lanes.
+                next_wps = [
+                    wp for wp in next_wps
+                    if wp.lane_type == carla.LaneType.Driving
+                ]
+
+            if len(next_wps) > 0:
+                # Prefer same lane id.
+                same_lane_wps = [
+                    wp for wp in next_wps
+                    if wp.lane_id == ego_wp.lane_id
+                ]
+
+                candidates = same_lane_wps if len(same_lane_wps) > 0 else next_wps
+
+                chosen_wp = min(
+                    candidates,
+                    key=lambda wp: self.angle_diff_deg(wp.transform.rotation.yaw, ref_yaw)
+                )
+
+            if chosen_wp is not None:
+                local_wp = self.world_to_ego_local_lane_point(
+                    ego_vehicle,
+                    chosen_wp.transform.location
+                )
+                last_valid_local_wp = local_wp.copy()
+            else:
+                # Fallback: keep generating unique forward points.
+                # This avoids repeated duplicate waypoints.
+                local_wp = np.array([0.0, dist], dtype=np.float32)
+
+                # If we already have a valid lane-center point, preserve its lateral offset.
+                if last_valid_local_wp is not None:
+                    local_wp[0] = last_valid_local_wp[0]
+
+            command_waypoints.append(local_wp.reshape(1, 2).astype(np.float32))
+
+        pred_waypoints = np.concatenate(command_waypoints, axis=0).astype(np.float32)
+
+        if np.isnan(pred_waypoints).any():
+            pred_waypoints[np.isnan(pred_waypoints)] = 0.0
+
+        if smooth:
+            pred_waypoints = self.smooth_lane_center_waypoints(
+                pred_waypoints,
+                alpha=0.35
+            )
+
+        if os.environ.get("DEBUG_GT_WAYPOINTS", "0") == "1":
+            print("lane_center shape =", pred_waypoints.shape)
+            print("lane_center pred_waypoints =", pred_waypoints)
+
+        return pred_waypoints
+
+    def get_gt_affordances(self, ego_vehicle):
+        """
+        Ground-truth values for the non-BEV controller inputs.
+        For your straight-road sudden-brake test, red light and stop sign are disabled.
+        """
+        world = ego_vehicle.get_world()
+        carla_map = world.get_map()
+        wp = carla_map.get_waypoint(ego_vehicle.get_location())
+
+        # InterfuserController treats smaller junction values as junction-like;
+        # for straight road, use 1.0 when not in junction, 0.0 when in junction.
+        is_junction = 0.0 if wp is not None and wp.is_junction else 1.0
+
+        # Disable traffic light and stop sign for this controlled verification case.
+        traffic_light_state = 0.0
+        stop_sign = 1.0
+
+        return is_junction, traffic_light_state, stop_sign
+
+    def build_gt_traffic_meta(self, ego_vehicle, tick_data):
+        """
+        Generate InterFuser's 20 x 20 x 7 traffic meta grid from CARLA ground truth.
+        """
+        loc = ego_vehicle.get_location()
+
+        actors_data = self.collect_actor_data_gt(ego_vehicle)
+
+        # Important: this should match InterFuser data collection format:
+        # x/y are CARLA world coordinates; theta is the IMU compass in radians.
+        # generate_heatmap() also expects the hazard-id lists saved by the
+        # original autopilot data collector. In this GT-controller test, we mark
+        # all nearby GT vehicles/walkers as present and leave traffic lights /
+        # stop signs disabled.
+        vehicle_ids = [
+            int(_id) for _id, item in actors_data.items()
+            if item.get("tpe", 0) == 0
+        ]
+        pedestrian_ids = [
+            int(_id) for _id, item in actors_data.items()
+            if item.get("tpe", 0) == 1
+        ]
+        measurements = {
+            "x": loc.x,
+            "y": loc.y,
+            "theta": tick_data["compass"],
+            "is_vehicle_present": vehicle_ids,
+            "is_bike_present": [],
+            "is_lane_vehicle_present": [],
+            "is_junction_vehicle_present": [],
+            "is_pedestrian_present": pedestrian_ids,
+            "is_red_light_present": [],
+            "is_stop_sign_present": [],
+        }
+
+        if len(actors_data) == 0:
+            return np.zeros((400, 7), dtype=np.float32)
+
+        heatmap = generate_heatmap(measurements, copy.deepcopy(actors_data))
+        traffic_meta = generate_det_data(
+            heatmap, measurements, copy.deepcopy(actors_data)
+        ).reshape(400, 7)
+
+        return traffic_meta.astype(np.float32)
+
+
+    def get_front_vehicle_state(
+        self,
+        ego_vehicle,
+        max_distance=200.0,
+        max_lateral_offset=2.5,
+    ):
+        """
+        Find the nearest vehicle ahead of ego in approximately the same lane.
+
+        Returns
+        -------
+        front_distance:
+            Longitudinal center-to-center distance in meters.
+
+        front_speed:
+            Front-vehicle velocity projected onto ego's forward direction,
+            in m/s.
+
+        front_actor_id:
+            CARLA actor ID of the selected front vehicle, or None when no
+            front vehicle is found.
+        """
+        world = ego_vehicle.get_world()
+
+        ego_transform = ego_vehicle.get_transform()
+        ego_location = ego_transform.location
+        ego_forward = ego_transform.get_forward_vector()
+        ego_right = ego_transform.get_right_vector()
+
+        nearest_distance = None
+        nearest_speed = None
+        nearest_actor_id = None
+
+        for actor in world.get_actors().filter("vehicle.*"):
+            if actor.id == ego_vehicle.id or not actor.is_alive:
+                continue
+
+            actor_location = actor.get_location()
+
+            dx = actor_location.x - ego_location.x
+            dy = actor_location.y - ego_location.y
+            dz = actor_location.z - ego_location.z
+
+            longitudinal_distance = (
+                dx * ego_forward.x
+                + dy * ego_forward.y
+                + dz * ego_forward.z
+            )
+
+            lateral_offset = (
+                dx * ego_right.x
+                + dy * ego_right.y
+                + dz * ego_right.z
+            )
+
+            # Ignore vehicles behind ego, vehicles too far away, and vehicles
+            # that are probably in another lane.
+            if longitudinal_distance <= 0.0:
+                continue
+
+            if longitudinal_distance > max_distance:
+                continue
+
+            if abs(lateral_offset) > max_lateral_offset:
+                continue
+
+            if (
+                nearest_distance is None
+                or longitudinal_distance < nearest_distance
+            ):
+                actor_velocity = actor.get_velocity()
+
+                projected_front_speed = (
+                    actor_velocity.x * ego_forward.x
+                    + actor_velocity.y * ego_forward.y
+                    + actor_velocity.z * ego_forward.z
+                )
+
+                nearest_distance = longitudinal_distance
+                nearest_speed = max(0.0, projected_front_speed)
+                nearest_actor_id = actor.id
+
+        if nearest_distance is None:
+            # No front vehicle: use a very large distance and zero relative
+            # speed, so the UPPAAL distance abstraction does not create a
+            # false obstacle.
+            ego_velocity = ego_vehicle.get_velocity()
+            ego_longitudinal_speed = (
+                ego_velocity.x * ego_forward.x
+                + ego_velocity.y * ego_forward.y
+                + ego_velocity.z * ego_forward.z
+            )
+
+            return 1000.0, max(0.0, ego_longitudinal_speed), None
+
+        return nearest_distance, nearest_speed, nearest_actor_id
+
     @torch.no_grad()
     def run_step(self, input_data, timestamp, vehicle=None):
         if not self.initialized:
@@ -407,95 +901,51 @@ class InterfuserAgent(autonomous_agent.AutonomousAgent):
         tick_data = self.tick(input_data)
 
         velocity = tick_data["speed"]
-        command = tick_data["next_command"]
 
-        rgb = (
-            self.rgb_front_transform(Image.fromarray(tick_data["rgb"]))
-            .unsqueeze(0)
-            .cuda()
-            .float()
-        )
-        rgb_left = (
-            self.rgb_left_transform(Image.fromarray(tick_data["rgb_left"]))
-            .unsqueeze(0)
-            .cuda()
-            .float()
-        )
-        rgb_right = (
-            self.rgb_right_transform(Image.fromarray(tick_data["rgb_right"]))
-            .unsqueeze(0)
-            .cuda()
-            .float()
-        )
-        rgb_center = (
-            self.rgb_center_transform(Image.fromarray(tick_data["rgb"]))
-            .unsqueeze(0)
-            .cuda()
-            .float()
-        )
-
-        cmd_one_hot = [0, 0, 0, 0, 0, 0]
-        cmd = command - 1
-        cmd_one_hot[cmd] = 1
-        cmd_one_hot.append(velocity)
-        mes = np.array(cmd_one_hot)
-        mes = torch.from_numpy(mes).float().unsqueeze(0).cuda()
-
-        input_data = {}
-        input_data["rgb"] = rgb
-        input_data["rgb_left"] = rgb_left
-        input_data["rgb_right"] = rgb_right
-        input_data["rgb_center"] = rgb_center
-        input_data["measurements"] = mes
-        input_data["target_point"] = (
-            torch.from_numpy(tick_data["target_point"]).float().cuda().view(1, -1)
-        )
-        input_data["lidar"] = (
-            torch.from_numpy(tick_data["lidar"]).float().cuda().unsqueeze(0)
-        )
-        if self.ensemble:
-            outputs = []
-            with torch.no_grad():
-                for net in self.nets:
-                    output = net(input_data)
-                    outputs.append(output)
-            traffic_meta = torch.mean(torch.stack([x[0] for x in outputs]), 0)
-            pred_waypoints = torch.mean(torch.stack([x[1] for x in outputs]), 0)
-            is_junction = torch.mean(torch.stack([x[2] for x in outputs]), 0)
-            traffic_light_state = torch.mean(torch.stack([x[3] for x in outputs]), 0)
-            stop_sign = torch.mean(torch.stack([x[4] for x in outputs]), 0)
-            bev_feature = torch.mean(torch.stack([x[5] for x in outputs]), 0)
-        else:
-            with torch.no_grad():
-                (
-                    traffic_meta,
-                    pred_waypoints,
-                    is_junction,
-                    traffic_light_state,
-                    stop_sign,
-                    bev_feature,
-                ) = self.net(input_data)
-        traffic_meta = traffic_meta.detach().cpu().numpy()[0]
-        bev_feature = bev_feature.detach().cpu().numpy()[0]
-        pred_waypoints = pred_waypoints.detach().cpu().numpy()[0]
-        is_junction = self.softmax(is_junction).detach().cpu().numpy().reshape(-1)[0]
-        traffic_light_state = (
-            self.softmax(traffic_light_state).detach().cpu().numpy().reshape(-1)[0]
-        )
-        stop_sign = self.softmax(stop_sign).detach().cpu().numpy().reshape(-1)[0]
-
-
-        if self.step % 2 == 0 or self.step < 4:
-            traffic_meta = self.tracker.update_and_predict(traffic_meta.reshape(20, 20, -1), tick_data['gps'], tick_data['compass'], self.step // 2)
-            traffic_meta = traffic_meta.reshape(400, -1)
-            self.traffic_meta_moving_avg = (
-                self.momentum * self.traffic_meta_moving_avg
-                + (1 - self.momentum) * traffic_meta
+        # PCLA passes the ego CARLA actor as vehicle. If not provided, try the
+        # leaderboard-style self._vehicle fallback.
+        ego_vehicle = vehicle if vehicle is not None else getattr(self, "_vehicle", None)
+        if ego_vehicle is None:
+            raise RuntimeError(
+                "GT-controller mode requires the ego CARLA vehicle actor. "
+                "Call run_step(input_data, timestamp, vehicle=ego_vehicle)."
             )
-        traffic_meta = self.traffic_meta_moving_avg
+
+        # ===== Controller-only replacement for InterFuser neural perception =====
+        # pred_waypoints = self.build_route_waypoints(tick_data)
+        pred_waypoints = self.build_lane_center_waypoints(
+            ego_vehicle,
+            num_waypoints=10,
+            spacing=1.0,
+            smooth=True
+        )
+        is_junction, traffic_light_state, stop_sign = self.get_gt_affordances(ego_vehicle)
+        traffic_meta = self.build_gt_traffic_meta(ego_vehicle, tick_data)
+
+        # Keep the variable name used by the original visualization/controller code.
+        self.traffic_meta_moving_avg = traffic_meta
 
         tick_data["raw"] = traffic_meta
-        tick_data["bev_feature"] = bev_feature
+        tick_data["bev_feature"] = None
+
+        # Ground-truth front-vehicle state required by the UPPAAL d0/d05/d1
+        # calculation in interfuser_controller.py.
+        front_distance, front_speed, front_actor_id = (
+            self.get_front_vehicle_state(ego_vehicle)
+        )
+
+        if os.environ.get("DEBUG_UPPAAL_FRONT_STATE", "0") == "1":
+            print(
+                "[UPPAAL front state] "
+                "ego_speed=%.3f m/s, front_distance=%.3f m, "
+                "front_speed=%.3f m/s, front_actor_id=%s"
+                % (
+                    velocity,
+                    front_distance,
+                    front_speed,
+                    str(front_actor_id),
+                )
+            )
 
         steer, throttle, brake, meta_infos = self.controller.run_step(
             velocity,
@@ -504,6 +954,8 @@ class InterfuserAgent(autonomous_agent.AutonomousAgent):
             traffic_light_state,
             stop_sign,
             self.traffic_meta_moving_avg,
+            front_distance=front_distance,
+            front_speed=front_speed,
         )
 
         if brake < 0.05:
@@ -559,11 +1011,13 @@ class InterfuserAgent(autonomous_agent.AutonomousAgent):
         map_t2 = cv2.resize(map_t2, (200, 200))
 
 
-        if self.step % 2 != 0 and self.step > 4:
-            control = self.prev_control
-        else:
-            self.prev_control = control
-            self.prev_surround_map = surround_map
+        # if self.step % 2 != 0 and self.step > 4:
+        #     control = self.prev_control
+        # else:
+        #     self.prev_control = control
+        #     self.prev_surround_map = surround_map
+        self.prev_control = control
+        self.prev_surround_map = surround_map
 
         tick_data["map"] = self.prev_surround_map
         tick_data["map_t1"] = map_t1
@@ -589,10 +1043,17 @@ class InterfuserAgent(autonomous_agent.AutonomousAgent):
         )
         tick_data["mes"] = "speed: %.2f" % velocity
         tick_data["time"] = "time: %.3f" % timestamp
-        surface = self._hic.run_interface(tick_data)
-        tick_data["surface"] = surface
+        # surface = self._hic.run_interface(tick_data)
+        # tick_data["surface"] = surface
+        if self._hic is not None:
+            surface = self._hic.run_interface(tick_data)
+            tick_data["surface"] = surface
+        else:
+            tick_data["surface"] = np.zeros((600, 1200, 3), dtype=np.uint8)
 
-        if SAVE_PATH is not None:
+        # if SAVE_PATH is not None:
+        #     self.save(tick_data)
+        if False and SAVE_PATH is not None:
             self.save(tick_data)
 
         return control
@@ -605,7 +1066,9 @@ class InterfuserAgent(autonomous_agent.AutonomousAgent):
         return
 
     def destroy(self):
-        if self.ensemble:
+        if hasattr(self, "nets"):
             del self.nets
-        else:
+        if hasattr(self, "net"):
             del self.net
+        if hasattr(self, "_hic") and self._hic is not None:
+            self._hic._quit()

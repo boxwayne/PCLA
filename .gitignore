@@ -31,3 +31,8 @@ pcla_agents/plant2/car_data.npy
 # local build dir + the archive itself (upload the archive to the Release; never commit it)
 _release_assets/
 pcla_assets.zip
+*.bak_*
+*.bak
+minimum_safe_distance_logs/
+__pycache__/
+*.pyc
