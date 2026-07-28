@@ -3,6 +3,7 @@ import json
 import copy
 import datetime
 import pathlib
+import csv
 import time
 import importlib
 import cv2
@@ -190,7 +191,7 @@ class InterfuserAgent(autonomous_agent.AutonomousAgent):
         self.rgb_left_transform = create_carla_rgb_transform(128)
         self.rgb_right_transform = create_carla_rgb_transform(128)
         self.rgb_center_transform = create_carla_rgb_transform(128, need_scale=False)
-
+        self.speed_history = []
         self.tracker = Tracker()
 
         self.input_buffer = {
@@ -957,6 +958,13 @@ class InterfuserAgent(autonomous_agent.AutonomousAgent):
             front_distance=front_distance,
             front_speed=front_speed,
         )
+        gt_velocity = tick_data['speed']
+        desired_speed = meta_infos[4]
+        self.speed_history.append({
+            "step": int(self.step),
+            "gt_velocity": float(gt_velocity),
+            "desired_speed": float(desired_speed),
+        })
 
         if brake < 0.05:
             brake = 0.0
@@ -1065,7 +1073,42 @@ class InterfuserAgent(autonomous_agent.AutonomousAgent):
         )
         return
 
+    def _save_speed_history(self):
+        if not self.speed_history:
+            return
+
+        output_dir = os.getcwd()
+        os.makedirs(output_dir, exist_ok=True)
+
+        csv_path = os.path.join(output_dir, "speed_history.csv")
+        with open(csv_path, "w", newline="") as csv_file:
+            writer = csv.DictWriter(csv_file, fieldnames=["step", "frame", "gt_velocity", "desired_speed"])
+            writer.writeheader()
+            writer.writerows(self.speed_history)
+
+        try:
+            import matplotlib.pyplot as plt
+
+            steps = [row["step"] for row in self.speed_history]
+            gt_velocity = [row["gt_velocity"] for row in self.speed_history]
+            desired_speed = [row["desired_speed"] for row in self.speed_history]
+
+            plt.figure(figsize=(10, 4))
+            plt.plot(steps, gt_velocity, label="gt_velocity", linewidth=2)
+            plt.plot(steps, desired_speed, label="desired_speed", linewidth=2)
+            plt.xlabel("step")
+            plt.ylabel("speed (m/s)")
+            plt.title("Speed History")
+            plt.grid(True, alpha=0.3)
+            plt.legend()
+            plt.tight_layout()
+            plt.savefig(os.path.join(output_dir, "speed_history.png"))
+            plt.close()
+        except ImportError:
+            print("matplotlib is not installed; saved speed history CSV only.")
+
     def destroy(self):
+        self._save_speed_history()
         if hasattr(self, "nets"):
             del self.nets
         if hasattr(self, "net"):

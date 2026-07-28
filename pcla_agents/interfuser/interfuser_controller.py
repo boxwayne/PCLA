@@ -346,4 +346,4 @@ class InterfuserController(object):
             throttle = 0
             brake = True
 
-        return steer, throttle, brake, (meta_info_1, meta_info_2, meta_info_3, safe_dis)
+        return steer, throttle, brake, (meta_info_1, meta_info_2, meta_info_3, desired_speed, safe_dis)

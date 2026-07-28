@@ -41,7 +41,7 @@ INITIAL_FRONT_GAP = 60.0
 
 # PCLA / InterFuser
 PCLA_AGENT = "if_if"
-PCLA_ROUTE = "/home/xlyu5/Research/PCLA/sample_route.xml"
+PCLA_ROUTE = "C:/Users/zhe8/Python_Projects/PCLA/sample_route.xml"
 
 # Scenario timeout
 SCENARIO_TIMEOUT = 60.0

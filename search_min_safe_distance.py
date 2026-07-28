@@ -14,16 +14,19 @@ python search_min_safe_distance.py \
 import argparse
 import csv
 import os
+import queue
 import re
 import shutil
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 
-SCENARIO_RUNNER_DIR = Path("/home/xlyu5/Research/scenario_runner")
-PCLA_DIR = Path("/home/xlyu5/Research/PCLA")
-CARLA_ROOT = Path("/home/xlyu5/Research/CARLA/carla15")
+SCENARIO_RUNNER_DIR = Path(r"C:/Users/zhe8/scenario_runner-0.9.16")
+PCLA_DIR = Path(r"C:/Users/zhe8/Python_Projects/PCLA")
+CARLA_ROOT = Path(r"C:/Users/zhe8/CARLA_0.9.16")
 INTERFUSER_ROOT = PCLA_DIR / "pcla_agents" / "interfuser"
 
 SCENARIO_FILE = PCLA_DIR / "front_brake_handoff_scenario.py"
@@ -54,7 +57,7 @@ def patch_scenario_file(original_text, args, trigger_gap):
 
     This intentionally works with the current file structure:
     - fixed constants at the top
-    - time.sleep(0.05) inside update()
+    - optional time.sleep(...) inside update()
     """
 
     initial_gap = max(args.initial_gap, trigger_gap + args.initial_gap_margin)
@@ -91,17 +94,14 @@ def patch_scenario_file(original_text, args, trigger_gap):
         f"{args.scenario_timeout:.6f}"
     )
 
-    # For automated search, make it fast by default.
-    # Your scenario currently has time.sleep(0.05); this replaces it temporarily.
-    text, n = re.subn(
+    # For older scenario versions, make automated search fast by replacing an
+    # explicit sleep. Current Simulink-bridge scenarios do not have one.
+    text, _ = re.subn(
         r"time\.sleep\(\s*[0-9.]+\s*\)",
         f"time.sleep({args.realtime_sleep:.6f})",
         text,
         count=1
     )
-
-    if n != 1:
-        raise RuntimeError("Could not replace time.sleep(...) in scenario file")
 
     SCENARIO_FILE.write_text(text)
 
@@ -124,18 +124,22 @@ def patch_interfuser_config(original_text, args):
 def build_env():
     env = os.environ.copy()
 
+    # CARLA's PythonAPI must come before site-packages so that
+    # "agents.navigation" resolves to CARLA's agents package, not the
+    # unrelated PyPI package named "agents".
     extra_paths = [
+        str(CARLA_ROOT / "PythonAPI" / "carla"),
+        str(SCENARIO_RUNNER_DIR),
         str(PCLA_DIR),
         str(INTERFUSER_ROOT),
-        str(SCENARIO_RUNNER_DIR),
-        str(CARLA_ROOT / "PythonAPI" / "carla"),
     ]
 
     old_pythonpath = env.get("PYTHONPATH", "")
-    if old_pythonpath:
-        env["PYTHONPATH"] = ":".join(extra_paths + [old_pythonpath])
-    else:
-        env["PYTHONPATH"] = ":".join(extra_paths)
+    pythonpath_entries = extra_paths + ([old_pythonpath] if old_pythonpath else [])
+
+    # Use the platform-specific separator:
+    # ";" on Windows and ":" on Linux/macOS.
+    env["PYTHONPATH"] = os.pathsep.join(pythonpath_entries)
 
     env["CARLA_ROOT"] = str(CARLA_ROOT)
     env["SCENARIO_RUNNER_ROOT"] = str(SCENARIO_RUNNER_DIR)
@@ -190,6 +194,72 @@ def parse_collision_result(output):
     raise RuntimeError("Found CollisionTest lines, but could not parse SUCCESS/FAILURE")
 
 
+def run_command_live(cmd, cwd, env, timeout):
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1
+    )
+
+    output_queue = queue.Queue()
+
+    def read_output():
+        try:
+            for line in proc.stdout:
+                output_queue.put(line)
+        finally:
+            output_queue.put(None)
+
+    reader = threading.Thread(target=read_output, daemon=True)
+    reader.start()
+
+    output_lines = []
+    deadline = time.monotonic() + timeout if timeout is not None else None
+    reader_finished = False
+    timed_out = False
+
+    while True:
+        try:
+            line = output_queue.get(timeout=0.1)
+        except queue.Empty:
+            line = None
+        else:
+            if line is None:
+                reader_finished = True
+            else:
+                output_lines.append(line)
+                print(line, end="", flush=True)
+
+        if proc.poll() is not None and reader_finished:
+            break
+
+        if deadline is not None and time.monotonic() > deadline:
+            timed_out = True
+            proc.kill()
+            break
+
+    if timed_out:
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+
+        timeout_message = (
+            f"\nScenarioRunner process timed out after {timeout:.1f} seconds\n"
+        )
+        output_lines.append(timeout_message)
+        print(timeout_message, end="", flush=True)
+        return subprocess.CompletedProcess(cmd, -9, "".join(output_lines))
+
+    return subprocess.CompletedProcess(cmd, proc.returncode, "".join(output_lines))
+
+
 def run_one_gap(args, original_scenario_text, original_interfuser_config_text, trigger_gap, trial):
     initial_gap = patch_scenario_file(
         original_text=original_scenario_text,
@@ -224,15 +294,13 @@ def run_one_gap(args, original_scenario_text, original_interfuser_config_text, t
         flush=True
     )
 
-    proc = subprocess.run(
+    proc = run_command_live(
         cmd,
         cwd=str(SCENARIO_RUNNER_DIR),
         env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
         timeout=args.process_timeout
     )
+    proc_stdout = proc.stdout or ""
 
     LOG_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -241,17 +309,49 @@ def run_one_gap(args, original_scenario_text, original_interfuser_config_text, t
         f"ego_{args.ego_speed:.1f}_front_{args.front_speed:.1f}.log"
     )
 
-    log_path.write_text(proc.stdout)
+    log_path.write_text(proc_stdout, encoding="utf-8")
+
+    global_result = parse_global_result(proc_stdout)
+
+    # A failed ScenarioRunner process is an execution error, not evidence
+    # that the tested distance is unsafe.
+    if proc.returncode != 0:
+        output_lines = proc_stdout.splitlines()
+        tail = "\n".join(output_lines[-40:])
+
+        print(
+            f"Result: ERROR | GLOBAL={global_result} | "
+            f"returncode={proc.returncode} | log={log_path}",
+            flush=True
+        )
+        print("\nLast ScenarioRunner output lines:", flush=True)
+        print(tail, flush=True)
+
+        raise RuntimeError(
+            "ScenarioRunner exited before producing a valid collision result. "
+            f"See log: {log_path}"
+        )
 
     try:
-        safe, collision_lines = parse_collision_result(proc.stdout)
+        safe, collision_lines = parse_collision_result(proc_stdout)
         parse_error = ""
     except Exception as e:
-        safe = False
-        collision_lines = []
-        parse_error = str(e)
+        output_lines = proc_stdout.splitlines()
+        tail = "\n".join(output_lines[-40:])
 
-    global_result = parse_global_result(proc.stdout)
+        print(
+            f"Result: ERROR | GLOBAL={global_result} | "
+            f"returncode={proc.returncode} | log={log_path}",
+            flush=True
+        )
+        print(f"Parse error: {e}", flush=True)
+        print("\nLast ScenarioRunner output lines:", flush=True)
+        print(tail, flush=True)
+
+        raise RuntimeError(
+            "ScenarioRunner completed without a parseable CollisionTest result. "
+            f"See log: {log_path}"
+        ) from e
 
     print(
         f"Result: {'SAFE' if safe else 'UNSAFE'} | "
@@ -260,9 +360,6 @@ def run_one_gap(args, original_scenario_text, original_interfuser_config_text, t
         f"log={log_path}",
         flush=True
     )
-
-    if parse_error:
-        print(f"Parse error: {parse_error}", flush=True)
 
     return {
         "gap": trigger_gap,

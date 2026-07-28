@@ -1,3 +1,92 @@
+import os
+import sys
+from pathlib import Path
+
+
+# ============================================================
+# Import paths — must appear before PCLA and srunner imports
+# ============================================================
+
+PROJECT_DIR = Path(r"C:\Users\zhe8\Python_Projects\PCLA")
+
+# Change this to your actual CARLA installation directory.
+CARLA_ROOT = Path(r"C:\Users\zhe8\CARLA_0.9.16")
+
+# Change this if ScenarioRunner is stored elsewhere.
+SCENARIO_RUNNER_ROOT = Path(
+    r"C:\Users\zhe8\scenario_runner-0.9.16"
+)
+
+CARLA_PYTHONAPI_DIR = CARLA_ROOT / "PythonAPI" / "carla"
+CARLA_AGENTS_DIR = CARLA_PYTHONAPI_DIR / "agents"
+
+required_paths = {
+    "CARLA PythonAPI": CARLA_PYTHONAPI_DIR,
+    "CARLA agents": CARLA_AGENTS_DIR,
+    "ScenarioRunner": SCENARIO_RUNNER_ROOT,
+}
+
+for name, path in required_paths.items():
+    if not path.exists():
+        raise FileNotFoundError(
+            f"{name} was not found:\n{path}\n"
+            "Correct CARLA_ROOT or SCENARIO_RUNNER_ROOT."
+        )
+
+# Put CARLA and ScenarioRunner before site-packages.
+priority_paths = [
+    str(CARLA_PYTHONAPI_DIR),
+    str(SCENARIO_RUNNER_ROOT),
+    str(PROJECT_DIR),
+]
+
+for path_string in reversed(priority_paths):
+    while path_string in sys.path:
+        sys.path.remove(path_string)
+    sys.path.insert(0, path_string)
+
+# Preserve these paths for subprocesses as well.
+old_pythonpath = os.environ.get("PYTHONPATH", "")
+os.environ["PYTHONPATH"] = os.pathsep.join(
+    priority_paths + ([old_pythonpath] if old_pythonpath else [])
+)
+
+
+# ============================================================
+# Normal imports
+# ============================================================
+
+import importlib.util
+import math
+import time
+import xml.etree.ElementTree as ET
+
+import carla
+import py_trees
+
+# Verify that Python found CARLA's agents package.
+agents_spec = importlib.util.find_spec("agents")
+
+if agents_spec is None or agents_spec.origin is None:
+    raise ImportError("Python could not find CARLA's agents package.")
+
+agents_origin = Path(agents_spec.origin).resolve()
+
+print(f"Using agents package: {agents_origin}")
+
+if "site-packages" in str(agents_origin).lower():
+    raise ImportError(
+        "Python is still importing the unrelated PyPI 'agents' package:\n"
+        f"{agents_origin}\n"
+        "CARLA_PYTHONAPI_DIR must be placed before site-packages."
+    )
+
+from agents.navigation.basic_agent import BasicAgent
+from PCLA import PCLA
+from srunner.scenariomanager.scenarioatomics.atomic_behaviors import (
+    AtomicBehavior,
+)
+
 import math
 import time
 import xml.etree.ElementTree as ET

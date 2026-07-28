@@ -1,4 +1,6 @@
 import math
+import socket
+import struct
 import numpy as np
 import carla
 
@@ -134,13 +136,111 @@ def vdbs_to_carla_twist(vx: float, vy: float, vz: float, wx: float, wy: float, w
     return vx_c, vy_c, vz_c, wx_c, wy_c, wz_c
 
 
+def recv_all(sock, nbytes):
+    buf = bytearray()
+    while len(buf) < nbytes:
+        chunk = sock.recv(nbytes - len(buf))
+        if not chunk:
+            raise ConnectionError("socket closed while receiving")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+class SimulinkEgoBridge:
+    def __init__(self, host="127.0.0.1", port=9999):
+        self.host = host
+        self.port = int(port)
+        self.server_socket = None
+        self.client_socket = None
+        self.client_address = None
+
+    def start(self):
+        if self.client_socket is not None:
+            return
+
+        self.server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.server_socket.bind((self.host, self.port))
+        self.server_socket.listen(1)
+        print(f"waiting for Simulink connection on {self.host}:{self.port}...", flush=True)
+        self.client_socket, self.client_address = self.server_socket.accept()
+        print(f"Simulink connected from {self.client_address}", flush=True)
+
+    def close(self):
+        for sock in (self.client_socket, self.server_socket):
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+
+        self.client_socket = None
+        self.server_socket = None
+        self.client_address = None
+
+    def receive_state(self):
+        if self.client_socket is None:
+            raise RuntimeError("Simulink bridge is not connected")
+
+        buf = recv_all(self.client_socket, 6 * 8)
+        x, y, vx, vy, yaw, wz = struct.unpack("<6d", buf)
+
+        z, vz, roll, pitch, wx, wy = -0.2, 0.0, 0.0, 0.0, 0.0, 0.0
+        y = -y
+        vy = -vy
+        yaw = -yaw
+        wz = -wz
+
+        x_c, y_c, z_c, roll_c, pitch_c, yaw_c = vdbs_to_carla_pose(
+            x, y, z, roll, pitch, yaw
+        )
+        vx_c, vy_c, vz_c, wx_c, wy_c, wz_c = vdbs_to_carla_twist(
+            vx, vy, vz, wx, wy, wz
+        )
+
+        return {
+            "location": carla.Location(x=x_c, y=y_c, z=z_c),
+            "rotation": carla.Rotation(
+                pitch=rad2deg(pitch_c),
+                yaw=rad2deg(yaw_c),
+                roll=rad2deg(roll_c),
+            ),
+            "velocity": carla.Vector3D(x=vx_c, y=vy_c, z=vz_c),
+            "angular_velocity": carla.Vector3D(
+                x=rad2deg(wx_c),
+                y=rad2deg(wy_c),
+                z=rad2deg(wz_c),
+            ),
+            "forward_speed": vx_c,
+        }
+
+    def apply_state(self, vehicle):
+        state = self.receive_state()
+        vehicle.set_target_velocity(state["velocity"])
+        vehicle.enable_constant_velocity(state["velocity"])
+        vehicle.set_target_angular_velocity(state["angular_velocity"])
+        vehicle.set_transform(carla.Transform(state["location"], state["rotation"]))
+        return state
+
+    def send_control(self, control):
+        if self.client_socket is None:
+            raise RuntimeError("Simulink bridge is not connected")
+
+        control_signal = (
+            float(control.throttle),
+            float(control.brake),
+            -1.0 * float(control.steer),
+        )
+        self.client_socket.sendall(struct.pack("<3d", *control_signal))
+
+
 def set_spector(world: carla.World, vehicle: carla.Vehicle, spectator: carla.Actor):
     ego = vehicle
     # ego_tf = ego.get_transform()
     # spectator.set_transform(
     #     carla.Transform(location=carla.Location(x=ego_tf.location.x, y=ego_tf.location.y, z=35), rotation=carla.Rotation(pitch=-90, yaw=0, roll=0)))
-    camera_pose = np.array(carla.Transform(location=carla.Location(x=0.0, y=-4.0, z=1.0), rotation=carla.Rotation(
-        pitch=0.0, yaw=90.0, roll=0.0)).get_matrix())
+    camera_pose = np.array(carla.Transform(location=carla.Location(x=-5.0, y=0.0, z=2.0), rotation=carla.Rotation(
+        pitch=10.0, yaw=0.0, roll=0.0)).get_matrix())
     ego_tf_g = np.array(ego.get_transform().get_matrix())
     sptr_tf_g = ego_tf_g @ camera_pose
     sptr_x_g = float(sptr_tf_g[0, 3])
